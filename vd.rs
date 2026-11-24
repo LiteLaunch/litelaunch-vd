@@ -15,7 +15,16 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const FILES: &[(&str, &[u8])] = &[("vd.py", include_bytes!("vd.py")), ("icon.png", include_bytes!("icon.png")), ("vd.ico", include_bytes!("vd.ico"))];
+const FILES: &[(&str, &[u8])] = &[
+    ("vd.py", include_bytes!("vd.py")),
+    ("ffmpeg.ps1", include_bytes!("ffmpeg.ps1")),
+    ("icon.png", include_bytes!("icon.png")),
+    ("vd.ico", include_bytes!("vd.ico")),
+];
+
+/// A download that hasn't finished in this long is taken as dead (the marker stays behind
+/// when the process is killed); the next one resumes the archive.
+const FFMPEG_STALE: Duration = Duration::from_secs(3 * 3600);
 
 /// Extracted results stay valid this long (the saved info's links expire after a few hours).
 const CACHE_TTL: Duration = Duration::from_secs(3600);
@@ -66,6 +75,8 @@ impl Default for VdConfig {
 pub enum Op {
     OpenFolder,
     InstallLib,
+    /// Download ffmpeg again after a failed attempt.
+    InstallFfmpeg,
     /// A JSON-RPC action from vd.py's results (`download` with its parameters).
     Rpc { method: String, params: Value },
 }
@@ -98,6 +109,51 @@ fn icon(host: &Host) -> String {
 
 fn has_lib(host: &Host) -> bool {
     host.data_dir.join("lib").join("yt_dlp").exists()
+}
+
+/// Where ffmpeg stands. yt-dlp needs it to merge video with audio and to convert audio.
+enum Ffmpeg {
+    Ready,
+    Downloading,
+    Failed(String),
+    Missing,
+}
+
+/// The order vd.py looks in: `ffmpeg_dir` from the settings, the downloaded one in
+/// <data>\ffmpeg, the plugin's folder, PATH.
+fn ffmpeg(host: &Host, cfg: &VdConfig) -> Ffmpeg {
+    let configured = cfg.ffmpeg_dir.trim();
+    let on_path = || std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("ffmpeg.exe").is_file()));
+    let has = |d: &Path| d.join("ffmpeg.exe").is_file();
+    if (!configured.is_empty() && has(Path::new(&expand_env(configured)))) || has(&host.data_dir.join("ffmpeg")) || has(&host.data_dir) || on_path() {
+        return Ffmpeg::Ready;
+    }
+    let marker = host.data_dir.join("ffmpeg.downloading");
+    let fresh = std::fs::metadata(&marker).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default() < FFMPEG_STALE);
+    if fresh {
+        return Ffmpeg::Downloading;
+    }
+    match std::fs::read_to_string(host.data_dir.join("ffmpeg.error")) {
+        Ok(e) => Ffmpeg::Failed(e.trim().to_string()),
+        Err(_) => Ffmpeg::Missing,
+    }
+}
+
+/// Starts ffmpeg.ps1 hidden; the marker is written here too, so the next keystroke doesn't
+/// start a second download before PowerShell is up.
+fn download_ffmpeg(host: &Host) {
+    let _ = std::fs::remove_file(host.data_dir.join("ffmpeg.error"));
+    let _ = std::fs::write(host.data_dir.join("ffmpeg.downloading"), "");
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(host.data_dir.join("ffmpeg.ps1"))
+        .arg("-Dir")
+        .arg(&host.data_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 /// `https://host/something` with no spaces: what yt-dlp can be asked about.
@@ -244,15 +300,38 @@ impl Plugin for Vd {
         if !has_lib(host) {
             return vec![item("Установить yt-dlp", "Enter запустит pip в отдельном окне".into(), Action::op(&Op::InstallLib))].into();
         }
+        // ffmpeg comes by itself, once: the first `vd` without it starts the download. Links work
+        // meanwhile, only formats that need merging or converting wait for it.
+        let downloading = || {
+            item(
+                "Скачиваю ffmpeg (86 МБ, один раз)…",
+                "Нужен, чтобы склеивать видео со звуком и делать mp3. Ссылку можно вставлять уже сейчас".into(),
+                Action::Nothing,
+            )
+        };
+        let ffmpeg_row = match ffmpeg(host, cfg) {
+            Ffmpeg::Ready => None,
+            Ffmpeg::Missing => {
+                download_ffmpeg(host);
+                Some(downloading())
+            }
+            Ffmpeg::Downloading => Some(downloading()),
+            Ffmpeg::Failed(e) => Some(item("ffmpeg не скачался · Enter — повторить", e, Action::op(&Op::InstallFfmpeg))),
+        };
+        let with_ffmpeg = |mut reply: Reply| {
+            reply.items.extend(ffmpeg_row.clone());
+            reply
+        };
+
         let folder = expand_env(&cfg.download_dir);
         let open_folder = item("Открыть папку загрузок", folder, Action::op(&Op::OpenFolder));
         let url = clean_url(q);
         if let Some(url) = &url {
             let cache = self.cache.lock().unwrap();
             if let Some((_, found)) = cache.get(url).filter(|(at, _)| at.elapsed() < CACHE_TTL) {
-                return items(found).into();
+                return with_ffmpeg(items(found).into());
             }
-            return Reply { slow: Some(Value::String(url.clone())), slow_note: Some("Получаю форматы видео".into()), ..Default::default() };
+            return with_ffmpeg(Reply { slow: Some(Value::String(url.clone())), slow_note: Some("Получаю форматы видео".into()), ..Default::default() });
         }
         // A link is probably coming: pay for the yt-dlp import now.
         if cfg.prewarm {
@@ -263,9 +342,9 @@ impl Plugin for Vd {
                 Some(url) => item("Ссылка из буфера обмена", url.clone(), Action::SetQuery(format!("{} {url}", cfg.keyword))),
                 None => item("Вставьте ссылку на видео", "YouTube, VK, Twitch, TikTok и ещё ~1800 сайтов".into(), Action::Nothing),
             };
-            return vec![first, open_folder].into();
+            return with_ffmpeg(vec![first, open_folder].into());
         }
-        vec![item("Некорректная ссылка", "Ожидается ссылка вида https://сайт/видео".into(), Action::Nothing)].into()
+        with_ffmpeg(vec![item("Некорректная ссылка", "Ожидается ссылка вида https://сайт/видео".into(), Action::Nothing)].into())
     }
 
     fn query_slow(&self, host: &Host, cfg: &VdConfig, data: Value) -> Result<Vec<Item>, String> {
@@ -297,6 +376,10 @@ impl Plugin for Vd {
                 let python = litelaunch_plugin::util::console_python(&host.python);
                 let lib = host.data_dir.join("lib");
                 let _ = Command::new(python).args(["-m", "pip", "install", "--target"]).arg(lib).arg("yt-dlp[default]").creation_flags(CREATE_NEW_CONSOLE).spawn();
+            }
+            Op::InstallFfmpeg => {
+                download_ffmpeg(host);
+                return After::Requery;
             }
             // Downloads take minutes: detached, vd.py reports through the launcher's tray icon.
             Op::Rpc { method, params } => {

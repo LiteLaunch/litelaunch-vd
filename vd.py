@@ -73,8 +73,9 @@ def which(name: str):
 
 
 def ffmpeg_dir(settings) -> str:
-    """Folder with ffmpeg.exe: from the settings, next to this script, or on PATH."""
-    for d in (settings.get("ffmpeg_dir"), str(HERE)):
+    """Folder with ffmpeg.exe: from the settings, the one the plugin downloads (ffmpeg.ps1),
+    next to this script, or on PATH."""
+    for d in (settings.get("ffmpeg_dir"), str(HERE / "ffmpeg"), str(HERE)):
         if d and (Path(expand(d)) / "ffmpeg.exe").is_file():
             return expand(d)
     exe = which("ffmpeg.exe")

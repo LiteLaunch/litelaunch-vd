@@ -10,6 +10,10 @@ The code is written from scratch for LiteLaunch: a native Rust front and a small
 - `vd.rs`: the native part, built into `vd.dll`. It checks the link and caches results per link for
   an hour. If yt-dlp is missing it offers to install it with pip. It can prewarm Python
   (`prewarm`, off by default). It embeds the files below and unpacks them to `%APPDATA%\LiteLaunch\vd`.
+- `ffmpeg.ps1`: when no ffmpeg is found (`ffmpeg_dir`, `%APPDATA%\LiteLaunch\vd\ffmpeg`, PATH), the first `vd`
+  starts it hidden. It downloads BtbN's GPL shared build from GitHub (~86 MB, resumed if interrupted) and keeps
+  only its `bin` in `%APPDATA%\LiteLaunch\vd\ffmpeg`. The list shows a row while it runs, and a retry row if it
+  failed.
 - `vd.py`: the worker. It speaks the Flow JSON-RPC v1 protocol, and the plugin runs it the way Flow would.
   - The query saves yt-dlp's unprocessed info, and the download reuses it without extracting again.
     Processed info gets 403 on YouTube https formats.
